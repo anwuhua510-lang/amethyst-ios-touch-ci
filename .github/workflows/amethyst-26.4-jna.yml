@@ -1,0 +1,206 @@
+name: Amethyst 26.4 compatibility test
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdl_test:
+        description: Include the 26.4 LWJGL and SDL3 test runtime
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      ARTIFACT_NAME: ${{ inputs.sdl_test && 'Amethyst-26.4-touch-test' || 'Amethyst-26.4-JNA-test' }}
+    steps:
+      - name: Check out build changes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out upstream staging
+        uses: actions/checkout@v4
+        with:
+          repository: AngelAuraMC/Amethyst-iOS
+          ref: c1f3aeade717cee43309cb58d176246cad69fa32
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '8'
+
+      - name: Build iOS JNA native library
+        run: |
+          mkdir -p "$RUNNER_TEMP/jna-source"
+          bash .github/amethyst-26.4/build-jnidispatch.sh "$RUNNER_TEMP/jna-source" "$RUNNER_TEMP/libjnidispatch_7_0_4.dylib"
+
+      - name: Stage 26.4 LWJGL and SDL3
+        if: inputs.sdl_test
+        run: bash .github/amethyst-26.4/stage-sdl.sh "$RUNNER_TEMP/amethyst-sdl"
+
+      - name: Build iOS Shaderc
+        if: inputs.sdl_test
+        run: bash .github/amethyst-26.4/build-shaderc.sh "$RUNNER_TEMP/amethyst-sdl"
+
+      - name: Stage MoltenVK 1.4.2 for iOS
+        if: inputs.sdl_test
+        run: |
+          archive="$RUNNER_TEMP/MoltenVK-ios.tar"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar -o "$archive"
+          echo "b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1  $archive" | shasum -a 256 -c
+          stage="$RUNNER_TEMP/amethyst-sdl"
+          dylib="$stage/Frameworks/libMoltenVK.dylib"
+          tar -xOf "$archive" MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK > "$dylib"
+          tar -xOf "$archive" MoltenVK/LICENSE > "$stage/lwjgl-licenses/MoltenVK-Apache-2.0.txt"
+          install_name_tool -id @rpath/libMoltenVK.dylib "$dylib"
+          codesign -f -s - "$dylib"
+          lipo "$dylib" -verify_arch arm64
+          xcrun vtool -show-build "$dylib" | grep -E '^[[:space:]]*platform IOS[[:space:]]*$'
+
+      - name: Build the iOS window agent
+        if: inputs.sdl_test
+        run: |
+          jdk25="$(/usr/libexec/java_home -v 25)"
+          work="$(mktemp -d)"
+          mkdir -p "$work/classes"
+          "$jdk25/bin/javac" --release 25 -d "$work/classes" .github/amethyst-26.4/IosWindowAgent.java
+          printf 'Premain-Class: org.angelauramc.amethyst.ios.IosWindowAgent\n' > "$work/manifest"
+          "$jdk25/bin/jar" --create --file "$RUNNER_TEMP/amethyst-sdl/libs_lwjgl343/amethyst-ios-window-agent.jar" \
+            --manifest "$work/manifest" -C "$work/classes" .
+
+      - name: Prepare Amethyst build
+        working-directory: upstream
+        timeout-minutes: 6
+        run: |
+          git apply ../.github/amethyst-26.4/launcher.patch
+          if [[ "${{ inputs.sdl_test }}" == true ]]; then
+            git apply ../.github/amethyst-26.4/sdl.patch
+            git apply --whitespace=error ../.github/amethyst-26.4/sdl-touch.patch
+            cp ../.github/amethyst-26.4/SDLTouchInput.{h,inc} Natives/
+            sdl_commit=fa2c02bb6e21974a89ea9824bc53c9932abe5f9c
+            sdl_archive="$RUNNER_TEMP/sdl-headers.tar.gz"
+            curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+              "https://codeload.github.com/libsdl-org/SDL/tar.gz/$sdl_commit" -o "$sdl_archive"
+            mkdir -p Natives/AmethystSDL
+            tar -xzf "$sdl_archive" -C Natives/AmethystSDL --strip-components=2 \
+              "SDL-$sdl_commit/include/SDL3"
+            # Resolve the SDK's internal includes from its staged directory.
+            perl -pi -e 's{<SDL3/(SDL[^>]+)>}{"$1"}g' Natives/AmethystSDL/SDL3/*.h
+          fi
+          brew install make
+          if ! command -v wget >/dev/null; then
+            brew install wget
+          fi
+          tools_dir="$RUNNER_TEMP/amethyst-tools"
+          mkdir -p "$tools_dir"
+          curl --fail --silent --show-error --location --retry 2 --max-time 90 \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 \
+            -o "$tools_dir/ldid"
+          echo "d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  $tools_dir/ldid" | shasum -a 256 -c
+          chmod +x "$tools_dir/ldid"
+          lipo "$tools_dir/ldid" -verify_arch x86_64
+          echo "$tools_dir" >> "$GITHUB_PATH"
+          brew_bin="$(brew --prefix)/bin"
+          echo "$brew_bin" >> "$GITHUB_PATH"
+          echo "BREW_BIN=$brew_bin" >> "$GITHUB_ENV"
+
+      - name: Archive and package
+        working-directory: upstream
+        run: |
+          xcodebuild archive -archivePath artifacts/ios -scheme AngelAuraAmethyst \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            AD_HOC_CODE_SIGNING_ALLOWED=1 CODE_SIGN_IDENTITY= \
+            BOOTJDK="$JAVA_HOME/bin" MAKE_CMAKE_PATH="$BREW_BIN"
+          app=artifacts/ios.xcarchive/Products/Applications/AngelAuraAmethyst.app
+          runtime="$app/java_runtimes/java-25-openjdk"
+          test -s depends/java-25-openjdk/lib/server/libjvm.dylib
+          ditto depends/java-25-openjdk "$runtime"
+          cp "$app/Frameworks/awt_xawt.framework/awt_xawt" "$runtime/lib/libawt_xawt.dylib"
+          cp "$RUNNER_TEMP/libjnidispatch_7_0_4.dylib" "$app/Frameworks/"
+          if [[ "${{ inputs.sdl_test }}" == true ]]; then
+            ditto "$RUNNER_TEMP/amethyst-sdl" "$app"
+            codesign -f -s - "$app/Frameworks/libspirv-cross-c-shared.0.dylib"
+          fi
+          ln -s ios.xcarchive/Products/Applications artifacts/Payload
+          gmake package PLATFORM=2
+          cp artifacts/org.angelauramc.amethyst-1.0-ios.ipa "artifacts/$ARTIFACT_NAME.ipa"
+
+      - name: Verify test IPA
+        working-directory: upstream
+        run: |
+          ipa="artifacts/$ARTIFACT_NAME.ipa"
+          unzip -tq "$ipa"
+          dir="$(mktemp -d)"
+          unzip -q "$ipa" -d "$dir"
+          app="$dir/Payload/AngelAuraAmethyst.app"
+          runtime="$app/java_runtimes/java-25-openjdk"
+          grep -E '^JAVA_VERSION="25(\.|")' "$runtime/release"
+          lipo "$runtime/lib/server/libjvm.dylib" -verify_arch arm64
+          test -s "$runtime/lib/libawt_xawt.dylib"
+          jna="$app/Frameworks/libjnidispatch_7_0_4.dylib"
+          cmp "$jna" "$RUNNER_TEMP/libjnidispatch_7_0_4.dylib"
+          codesign --verify --strict "$jna"
+          if [[ "${{ inputs.sdl_test }}" == true ]]; then
+            strings "$app/AngelAuraAmethyst" > "$dir/launcher-strings.txt"
+            grep -F '[SDL3] Host main ready on UIKit thread' "$dir/launcher-strings.txt"
+            grep -F 'amethyst-ios-window-agent.jar' "$dir/launcher-strings.txt"
+            test -s "$app/Frameworks/lwjgl-3.4.3/libshaderc.dylib"
+            test -s "$app/Frameworks/lwjgl-3.4.3/libSPIRV-Tools-shared.dylib"
+            cmp "$app/Frameworks/libMoltenVK.dylib" "$RUNNER_TEMP/amethyst-sdl/Frameworks/libMoltenVK.dylib"
+            codesign --verify --strict "$app/Frameworks/libMoltenVK.dylib"
+            grep -F 'org.lwjgl.shaderc.spirv_tools.libname' "$dir/launcher-strings.txt"
+            grep -F 'amethyst.narrator.disabled=true' "$dir/launcher-strings.txt"
+            grep -F '[SDL Touch] Attached Amethyst controls to the SDL window' "$dir/launcher-strings.txt"
+            "$JAVA_HOME/bin/javap" -classpath "$app/libs/launcher.jar" -c com.mojang.text2speech.Narrator \
+              > "$dir/narrator-bytecode.txt"
+            grep -F 'amethyst.narrator.disabled' "$dir/narrator-bytecode.txt"
+            grep -F 'com/mojang/text2speech/NarratorDummy' "$dir/narrator-bytecode.txt"
+            diff -qr "$RUNNER_TEMP/amethyst-sdl/libs_lwjgl343" "$app/libs_lwjgl343"
+            for jar in "$app/libs_lwjgl343/"*.jar; do
+              unzip -Z1 "$jar" > "$dir/lwjgl-entries.txt"
+              if grep -q '^META-INF/versions/25/' "$dir/lwjgl-entries.txt"; then
+                echo "Java 25 FFM overlay still present in $jar" >&2
+                exit 1
+              fi
+            done
+            diff -qr "$RUNNER_TEMP/amethyst-sdl/Frameworks/lwjgl-3.4.3" "$app/Frameworks/lwjgl-3.4.3"
+            for library in "$app/Frameworks/lwjgl-3.4.3/"*.dylib; do
+              codesign --verify --strict "$library"
+            done
+            spvc="$app/Frameworks/libspirv-cross-c-shared.0.dylib"
+            lipo "$spvc" -verify_arch arm64
+            codesign --verify --strict "$spvc"
+            xcrun vtool -show-build "$spvc" > "$dir/spvc-platform.txt"
+            grep -Eq '^[[:space:]]*platform IOS[[:space:]]*$' "$dir/spvc-platform.txt"
+            export LC_ALL=C
+            "$JAVA_HOME/bin/javap" -classpath "$app/libs_lwjgl343/lwjgl-spvc.jar" -c -p \
+              'org.lwjgl.util.spvc.Spvc$Functions' > "$dir/spvc-functions.txt"
+            sed -n 's/.*\/\/ String \(spvc_[[:alnum:]_]*\)$/\1/p' "$dir/spvc-functions.txt" \
+              | sort -u > "$dir/spvc-required.txt"
+            test "$(wc -l < "$dir/spvc-required.txt")" -eq 168
+            nm -gU "$spvc" | awk '$NF ~ /^_spvc_/ { print substr($NF, 2) }' \
+              | sort -u > "$dir/spvc-exports.txt"
+            comm -23 "$dir/spvc-required.txt" "$dir/spvc-exports.txt" | tee "$dir/spvc-missing.txt"
+            test ! -s "$dir/spvc-missing.txt"
+            echo "Verified $(wc -l < "$dir/spvc-required.txt") SPIRV-Cross functions"
+          fi
+          shasum -a 256 "$ipa" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SideStore IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: upstream/artifacts/${{ env.ARTIFACT_NAME }}.ipa
+          if-no-files-found: error
