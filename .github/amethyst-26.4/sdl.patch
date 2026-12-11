@@ -1,0 +1,87 @@
+diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
+index 67c0da1..686d41f 100644
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -247,6 +247,8 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
+     margv[++margc] = "-Xms128M";
+     margv[++margc] = [NSString stringWithFormat:@"-Xmx%dM", allocmem].UTF8String;
+     margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@/Frameworks", NSBundle.mainBundle.bundlePath].UTF8String;
++    NSString *sdlLibrariesPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"libs_lwjgl343"];
++    BOOL useSdl = useBundledJna && [fm fileExistsAtPath:[sdlLibrariesPath stringByAppendingPathComponent:@"lwjgl-sdl.jar"]];
+     if (useBundledJna) {
+         NSString *frameworks = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
+         margv[++margc] = [NSString stringWithFormat:@"-Djna.boot.library.path=%@", frameworks].UTF8String;
+@@ -255,6 +257,40 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
+         margv[++margc] = "-Djna.noclasspath=true";
+         margv[++margc] = "-Djna.debug_load.jna=true";
+         NSLog(@"[JNA] Using bundled libjnidispatch_7_0_4.dylib for Minecraft 26.4");
++        if (useSdl) {
++            NSString *nativePath = [frameworks stringByAppendingPathComponent:@"lwjgl-3.4.3"];
++            NSString *sdlPath = [nativePath stringByAppendingPathComponent:@"libSDL3.dylib"];
++            // UIKit owns the app entry point. Tell SDL that the host is ready
++            // before Minecraft initializes SDL video on its render thread.
++            void (^prepareSdl)(void) = ^{
++                void *library = dlopen(sdlPath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
++                if (!library) {
++                    NSLog(@"[SDL3] Could not open bundled SDL: %s", dlerror());
++                    return;
++                }
++                void (*setMainReady)(void) = (void (*)(void))dlsym(library, "SDL_SetMainReady");
++                if (!setMainReady) {
++                    NSLog(@"[SDL3] Could not resolve SDL_SetMainReady: %s", dlerror());
++                    return;
++                }
++                setMainReady();
++                NSLog(@"[SDL3] Host main ready on UIKit thread");
++            };
++            if (NSThread.isMainThread) {
++                prepareSdl();
++            } else {
++                dispatch_sync(dispatch_get_main_queue(), prepareSdl);
++            }
++            margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.librarypath=%@", nativePath].UTF8String;
++            margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.sdl.libname=%@", sdlPath].UTF8String;
++            margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.spvc.libname=%@/libspirv-cross-c-shared.0.dylib", frameworks].UTF8String;
++            margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.shaderc.spirv_tools.libname=%@/libSPIRV-Tools-shared.dylib", nativePath].UTF8String;
++            margv[++margc] = "-Dorg.lwjgl.util.Debug=true";
++            margv[++margc] = "-Dorg.lwjgl.util.DebugLoader=true";
++            margv[++margc] = "-Damethyst.narrator.disabled=true";
++            margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/amethyst-ios-window-agent.jar", sdlLibrariesPath].UTF8String;
++            NSLog(@"[SDL3] Using bundled 26.4 LWJGL jars and iOS SDL3");
++        }
+     }
+     margv[++margc] = [NSString stringWithFormat:@"-Duser.dir=%@", gameDir].UTF8String;
+     margv[++margc] = [NSString stringWithFormat:@"-Duser.home=%s", getenv("POJAV_HOME")].UTF8String;
+@@ -375,6 +411,17 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
+     NSLog(@"[Init] Found JLI lib");
+ 
+     NSString *classpath = [NSString stringWithFormat:@"%@/*", librariesPath];
++    if (useSdl) {
++        // Select a single LWJGL generation. The legacy jar contains core classes too.
++        NSMutableArray<NSString *> *entries = [NSMutableArray arrayWithObject:
++            [sdlLibrariesPath stringByAppendingPathComponent:@"*"]];
++        for (NSString *file in [fm contentsOfDirectoryAtPath:librariesPath error:nil]) {
++            if ([file hasSuffix:@".jar"] && ![file isEqualToString:@"lwjgl.jar"]) {
++                [entries addObject:[librariesPath stringByAppendingPathComponent:file]];
++            }
++        }
++        classpath = [entries componentsJoinedByString:@":"];
++    }
+     if (launchJar) {
+         classpath = [classpath stringByAppendingFormat:@":%@", launchTarget];
+     }
+diff --git a/JavaApp/src/launcher/com/mojang/text2speech/Narrator.java b/JavaApp/src/launcher/com/mojang/text2speech/Narrator.java
+index 1eab3b2..f7c75fb 100644
+--- a/JavaApp/src/launcher/com/mojang/text2speech/Narrator.java
++++ b/JavaApp/src/launcher/com/mojang/text2speech/Narrator.java
+@@ -12,6 +12,10 @@ public interface Narrator {
+     void destroy();
+ 
+     static Narrator getNarrator() {
++        if (Boolean.getBoolean("amethyst.narrator.disabled")) {
++            System.out.println("[Narrator] Using silent narrator for the iOS SDL runtime");
++            return new NarratorDummy();
++        }
+         return new NarratorOSX();
+     }
+ 
