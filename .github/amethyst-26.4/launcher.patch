@@ -1,0 +1,38 @@
+diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
+index 54cdd58..67c0da1 100644
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -183,8 +183,16 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
+         gameDir = @(getenv("POJAV_GAME_DIR"));
+         launchJar = YES;
+     }
++    BOOL useBundledJna = !launchJar && [launchTarget[@"id"] isEqualToString:@"26.4"] &&
++        [[launchTarget[@"libraries"] valueForKey:@"name"] containsObject:@"net.java.dev.jna:jna:5.19.1-mojang"];
+     NSLog(@"[JavaLauncher] Looking for Java %d or later", minVersion);
+-    NSString *javaHome = getSelectedJavaHome(defaultJRETag, minVersion);
++    NSString *javaHome = useBundledJna
++        ? [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"java_runtimes/java-25-openjdk"]
++        : getSelectedJavaHome(defaultJRETag, minVersion);
++    if (useBundledJna && ![fm fileExistsAtPath:[javaHome stringByAppendingPathComponent:@"lib/libjli.dylib"]]) {
++        NSLog(@"[JavaLauncher] Bundled Java 25 is missing");
++        javaHome = nil;
++    }
+ 
+     if (javaHome == nil) {
+         UIKit_returnToSplitView();
+@@ -239,6 +247,15 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
+     margv[++margc] = "-Xms128M";
+     margv[++margc] = [NSString stringWithFormat:@"-Xmx%dM", allocmem].UTF8String;
+     margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@/Frameworks", NSBundle.mainBundle.bundlePath].UTF8String;
++    if (useBundledJna) {
++        NSString *frameworks = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
++        margv[++margc] = [NSString stringWithFormat:@"-Djna.boot.library.path=%@", frameworks].UTF8String;
++        margv[++margc] = "-Djna.boot.library.name=jnidispatch_7_0_4";
++        margv[++margc] = "-Djna.nosys=true";
++        margv[++margc] = "-Djna.noclasspath=true";
++        margv[++margc] = "-Djna.debug_load.jna=true";
++        NSLog(@"[JNA] Using bundled libjnidispatch_7_0_4.dylib for Minecraft 26.4");
++    }
+     margv[++margc] = [NSString stringWithFormat:@"-Duser.dir=%@", gameDir].UTF8String;
+     margv[++margc] = [NSString stringWithFormat:@"-Duser.home=%s", getenv("POJAV_HOME")].UTF8String;
+     margv[++margc] = [NSString stringWithFormat:@"-Duser.timezone=%@", NSTimeZone.localTimeZone.name].UTF8String;
