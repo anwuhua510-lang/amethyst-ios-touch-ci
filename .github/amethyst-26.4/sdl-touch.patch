@@ -1,0 +1,155 @@
+diff --git a/Natives/input_bridge_v3.m b/Natives/input_bridge_v3.m
+--- a/Natives/input_bridge_v3.m
++++ b/Natives/input_bridge_v3.m
+@@ -465,7 +465,10 @@
+     }
+ }
+ */
++#include "SDLTouchInput.inc"
++
+ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
++    if (SDLTouchSendCursor(event, x, y)) return;
+     if (!GLFW_invoke_CursorPos || !isInputReady) return;
+ 
+     switch (event) {
+@@ -529,6 +532,7 @@
+ }
+ 
+ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
++    if (SDLTouchSendKey(key, action, mods)) return;
+     if (GLFW_invoke_Key && isInputReady) {
+         keyDownBuffer[MAX(0, key-31)]=(jbyte)action;
+         if (mods == 0) {
+@@ -551,6 +555,7 @@
+ }
+ 
+ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
++    if (SDLTouchSendButton(button, action)) return;
+     if (isInputReady) {
+         if (button == -1) {
+         } else if (GLFW_invoke_MouseButton) {
+@@ -592,6 +597,7 @@
+ }
+ 
+ void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset) {
++    if (SDLTouchSendScroll(xoffset, yoffset)) return;
+     if (GLFW_invoke_Scroll && isInputReady) {
+         if (isUseStackQueueCall) {
+             sendDataFloat(EVENT_TYPE_SCROLL, xoffset, yoffset, 0, 0);
+diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -13,6 +13,8 @@
+ #import "input/KeyboardInput.h"
+ 
+ #import "JavaLauncher.h"
++#import "MinecraftOptionUtils.h"
++#import "SDLTouchInput.h"
+ #import "LauncherPreferences.h"
+ #import "MinecraftResourceUtils.h"
+ #import "PLProfiles.h"
+@@ -61,7 +63,66 @@
+ 
+ @end
+ 
++@interface AmethystTouchCaptureView : UIView
++@property(nonatomic, weak) SurfaceViewController *controller;
++@end
++
++@implementation AmethystTouchCaptureView
++- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
++    SurfaceViewController *controller = self.controller;
++    if (controller) [controller touchesBegan:touches withEvent:event];
++    else [super touchesBegan:touches withEvent:event];
++}
++- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
++    SurfaceViewController *controller = self.controller;
++    if (controller) [controller touchesMoved:touches withEvent:event];
++    else [super touchesMoved:touches withEvent:event];
++}
++- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
++    SurfaceViewController *controller = self.controller;
++    if (controller) [controller touchesEnded:touches withEvent:event];
++    else [super touchesEnded:touches withEvent:event];
++}
++- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
++    SurfaceViewController *controller = self.controller;
++    if (controller) [controller touchesCancelled:touches withEvent:event];
++    else [super touchesCancelled:touches withEvent:event];
++}
++
++@end
++
+ @implementation SurfaceViewController
++
++- (void)updateSDLTouchOverlay {
++    UIWindow *window = AmethystSDLTouchWindow();
++    UIView *host = window.rootViewController.view;
++    if (!host) return;
++    CGSize size = host.bounds.size;
++    if (size.width <= 0 || size.height <= 0) return;
++    if (host != self.view && self.rootView.superview != host) {
++        self.surfaceView.hidden = YES;
++        self.touchView.backgroundColor = UIColor.clearColor;
++        ((AmethystTouchCaptureView *)self.touchView).controller = self;
++        [host addSubview:self.rootView];
++        NSLog(@"[SDL Touch] Attached Amethyst controls to the SDL window");
++    }
++    CGRect frame = CGRectMake(0, 0, size.width, size.height);
++    if (host != self.view && !CGSizeEqualToSize(self.touchView.bounds.size, size)) {
++        self.rootView.frame = CGRectMake(0, 0, size.width + 30.0, size.height);
++        self.touchView.frame = frame;
++        self.ctrlView.frame = UIEdgeInsetsInsetRect(frame, host.safeAreaInsets);
++        [self.ctrlView.subviews makeObjectsPerformSelector:@selector(update)];
++        [self updateSavedResolution];
++    }
++    BOOL relative = AmethystSDLTouchRelativeMode();
++    if (isGrabbing != relative) {
++        isGrabbing = relative;
++        if (relative) [MinecraftOptionUtils.sharedInstance updateMCGuiScale];
++        [self updateGrabState];
++        [self updateControlHiddenState:self.toggleHidden];
++        NSLog(@"[SDL Touch] Relative mouse mode: %@", relative ? @"on" : @"off");
++    }
++}
+ 
+ - (instancetype)initWithMetadata:(NSDictionary *)metadata {
+     self = [super init];
+@@ -90,7 +151,9 @@
+     }
+ 
+     // Perform Gamepad joystick ticking, while also controlling frame rate?
++    __weak SurfaceViewController *weakSelf = self;
+     id tickInput = ^{
++        [weakSelf updateSDLTouchOverlay];
+         [GyroInput tick];
+         [ControllerInput tick];
+     };
+@@ -121,7 +184,7 @@
+     self.surfaceView.multipleTouchEnabled = YES;
+     pojavWindow = self.surfaceView;
+ 
+-    self.touchView = [[UIView alloc] initWithFrame:self.view.frame];
++    self.touchView = [[AmethystTouchCaptureView alloc] initWithFrame:self.view.frame];
+     self.touchView.backgroundColor = [UIColor colorWithRed:0 green:0 blue:0 alpha:1];
+     self.touchView.multipleTouchEnabled = YES;
+     [self.touchView addSubview:self.surfaceView];
+diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -13,6 +13,7 @@
+ 
+ #import "ios_uikit_bridge.h"
+ #import "JavaLauncher.h"
++#import "SDLTouchInput.h"
+ #import "LauncherPreferences.h"
+ #import "MinecraftOptionUtils.h"
+ #import "PLLogOutputView.h"
+@@ -274,6 +275,7 @@
+                     return;
+                 }
+                 setMainReady();
++                AmethystSDLTouchEnable(library);
+                 NSLog(@"[SDL3] Host main ready on UIKit thread");
+             };
+             if (NSThread.isMainThread) {
